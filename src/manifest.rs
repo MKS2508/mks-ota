@@ -70,6 +70,30 @@ impl Urgency {
     }
 }
 
+/// Tri-state outcome of an update decision against the release hub.
+///
+/// Serialized as camelCase strings ("available", "upToDate", "unknownToHub")
+/// for consumption by the frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Availability {
+    /// Update is available and newer than current.
+    Available,
+    /// Already up to date (or remote is older/same).
+    #[default]
+    UpToDate,
+    /// The hub returned `newerThanCurrent: null` (e.g. unreleased local build unknown to the hub,
+    /// or `current` was omitted).
+    UnknownToHub,
+}
+
+impl Availability {
+    #[inline]
+    pub fn is_available(&self) -> bool {
+        matches!(self, Availability::Available)
+    }
+}
+
 /// `GET /api/components/{component}/latest?target=<t>&arch=<a>` response.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +182,60 @@ impl HubLatest {
             return Ok(self.newer_than_current == Some(true));
         }
         self.is_newer_than(current)
+    }
+
+    /// Decides whether a manifest represents an upgrade over `active_version`.
+    ///
+    /// Respects the hub's ordering policy:
+    /// - If `ordering == Some("published")`:
+    ///   - `newer_than_current: Some(true)` => `Ok(Availability::Available)`
+    ///   - `newer_than_current: Some(false)` => `Ok(Availability::UpToDate)`
+    ///   - `newer_than_current: None` => `Ok(Availability::UnknownToHub)`
+    /// - If `ordering` is not `"published"` (fallback to semver):
+    ///   - Parses `self.version` as semver.
+    ///   - If `active_version` is `None`: returns `Ok(Availability::Available)`.
+    ///   - Otherwise, parses `active_version` as semver. If `latest > current`, returns
+    ///     `Ok(Availability::Available)`, otherwise `Ok(Availability::UpToDate)`.
+    pub fn update_decision(&self, active_version: Option<&str>) -> Result<Availability, OtaError> {
+        if self.ordering.as_deref() == Some("published") {
+            return match self.newer_than_current {
+                Some(true) => Ok(Availability::Available),
+                Some(false) => Ok(Availability::UpToDate),
+                None => Ok(Availability::UnknownToHub),
+            };
+        }
+        let latest = semver::Version::parse(&self.version)?;
+        let current_ver = match active_version {
+            Some(v) => v,
+            None => return Ok(Availability::Available),
+        };
+        let current = semver::Version::parse(current_ver)?;
+        if latest > current {
+            Ok(Availability::Available)
+        } else {
+            Ok(Availability::UpToDate)
+        }
+    }
+
+    /// Decides whether the hub's partial manifest is an upgrade over what the app
+    /// currently serves, checking whether the native binary satisfies the declared
+    /// compatibility window before deciding availability.
+    pub fn partial_update_decision(
+        &self,
+        native_version: &str,
+        active_version: Option<&str>,
+    ) -> Result<Availability, OtaError> {
+        self.accepts_native(native_version)?;
+        self.update_decision(active_version)
+    }
+
+    /// Decides whether the hub's sidecar manifest is an upgrade over the
+    /// currently-applied version.
+    pub fn sidecar_update_decision(
+        &self,
+        active_version: Option<&str>,
+    ) -> Result<Availability, OtaError> {
+        self.update_decision(active_version)
     }
 }
 
@@ -365,6 +443,94 @@ mod tests {
         let m = published("0.4.6-nightly.f0758e60", Some(false));
         assert!(m.is_newer_than("0.4.6-nightly.4737fef9").unwrap());
         assert!(!m.is_update_over("0.4.6-nightly.4737fef9").unwrap());
+    }
+
+    // ── Availability & update_decision variants ──────────────────────────
+
+    #[test]
+    fn availability_enum_serde_and_helpers() {
+        assert_eq!(Availability::default(), Availability::UpToDate);
+        assert!(Availability::Available.is_available());
+        assert!(!Availability::UpToDate.is_available());
+        assert!(!Availability::UnknownToHub.is_available());
+
+        assert_eq!(serde_json::to_string(&Availability::Available).unwrap(), "\"available\"");
+        assert_eq!(serde_json::to_string(&Availability::UpToDate).unwrap(), "\"upToDate\"");
+        assert_eq!(serde_json::to_string(&Availability::UnknownToHub).unwrap(), "\"unknownToHub\"");
+
+        assert_eq!(serde_json::from_str::<Availability>("\"available\"").unwrap(), Availability::Available);
+        assert_eq!(serde_json::from_str::<Availability>("\"upToDate\"").unwrap(), Availability::UpToDate);
+        assert_eq!(serde_json::from_str::<Availability>("\"unknownToHub\"").unwrap(), Availability::UnknownToHub);
+    }
+
+    #[test]
+    fn update_decision_published_available() {
+        let m = published("0.4.6-nightly.4737fef9", Some(true));
+        assert_eq!(m.update_decision(Some("0.4.6-nightly.f0758e60")).unwrap(), Availability::Available);
+    }
+
+    #[test]
+    fn update_decision_published_uptodate() {
+        let m = published("0.4.6-nightly.f0758e60", Some(false));
+        assert_eq!(m.update_decision(Some("0.4.6-nightly.4737fef9")).unwrap(), Availability::UpToDate);
+    }
+
+    #[test]
+    fn update_decision_published_unknowntohub() {
+        let m = published("0.4.6-local.dirty", None);
+        assert_eq!(m.update_decision(Some("0.4.6-local.dirty")).unwrap(), Availability::UnknownToHub);
+    }
+
+    #[test]
+    fn update_decision_semver_fallback() {
+        let m = HubLatest {
+            version: "0.2.0".into(),
+            ordering: None,
+            ..sample("sha256:unknown")
+        };
+        // Superior
+        assert_eq!(m.update_decision(Some("0.1.0")).unwrap(), Availability::Available);
+        // Igual
+        assert_eq!(m.update_decision(Some("0.2.0")).unwrap(), Availability::UpToDate);
+        // Inferior
+        assert_eq!(m.update_decision(Some("0.3.0")).unwrap(), Availability::UpToDate);
+        // Sin versión activa previa
+        assert_eq!(m.update_decision(None).unwrap(), Availability::Available);
+    }
+
+    #[test]
+    fn update_decision_partial_window_check() {
+        let m = HubLatest {
+            version: "0.2.5".into(),
+            native_min: Some("0.2.0".into()),
+            native_max: Some("0.2.x".into()),
+            ordering: None,
+            ..sample("sha256:unknown")
+        };
+        // Nativo compatible y versión superior
+        assert_eq!(
+            m.partial_update_decision("0.2.1", Some("0.2.0")).unwrap(),
+            Availability::Available
+        );
+        // Nativo compatible y versión igual
+        assert_eq!(
+            m.partial_update_decision("0.2.1", Some("0.2.5")).unwrap(),
+            Availability::UpToDate
+        );
+        // Nativo incompatible
+        assert!(matches!(
+            m.partial_update_decision("0.3.0", Some("0.2.0")).unwrap_err(),
+            OtaError::Incompatible { .. }
+        ));
+    }
+
+    #[test]
+    fn update_decision_sidecar_delegates() {
+        let m = published("0.4.6-nightly.4737fef9", Some(true));
+        assert_eq!(
+            m.sidecar_update_decision(Some("0.4.6-nightly.f0758e60")).unwrap(),
+            Availability::Available
+        );
     }
 
     #[test]

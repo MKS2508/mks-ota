@@ -60,4 +60,4 @@ mod tauri_major {
         );
     }
 }
-pub use manifest::{HubLatest, Urgency};
+pub use manifest::{Availability, HubLatest, Urgency};
