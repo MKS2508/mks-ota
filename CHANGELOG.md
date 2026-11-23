@@ -2,6 +2,17 @@
 
 Versions are git tags (`vX.Y.Z`); consumers pin a `rev`/`tag` (see README).
 
+## 0.6.1 — 2026-11-23
+
+Enum `Availability` and update decision helpers on `HubLatest` (`track/wraith/la-decision-de-ota-vive-en-la-app-y-no-en-mks-ota`).
+
+### Added
+- `manifest::Availability` (`Available`, `UpToDate`, `UnknownToHub`, camelCase serialization for frontend consumption) and `Availability::is_available`.
+- `HubLatest::update_decision`: evaluates ordering policy (`ordering == "published"` uses `newer_than_current`, fallback to strict semver comparison with `active_version`).
+- `HubLatest::partial_update_decision`: validates `accepts_native(native_version)` before deciding update availability.
+- `HubLatest::sidecar_update_decision`: evaluates update availability for sidecar components.
+- Root re-export of `Availability` from `mks_ota`.
+
 ## 0.6.0 — 2026-11-10
 
 Tauri 3 support next to Tauri 2 (TR-42 of `tpv-el-haido2`). No change for Tauri 2 consumers:
