@@ -37,3 +37,16 @@ fn downstream_use_of_the_policy() {
     pending.cancel();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "NeverIdle never applies");
 }
+
+#[test]
+fn downstream_opts_into_a_policy_table() {
+    use mks_ota::policy::{decide_with, PolicyTable};
+    assert_eq!(
+        decide_with(&PolicyTable::AUTO_URGENT, Urgency::Urgent, ApplyKind::Restart),
+        Decision::ApplyWhenIdle
+    );
+    assert_eq!(
+        decide_with(&PolicyTable::DEFAULT, Urgency::Urgent, ApplyKind::Restart),
+        decide(Urgency::Urgent, ApplyKind::Restart)
+    );
+}

@@ -1,6 +1,6 @@
 [package]
 name = "mks-ota-tauri3"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "mks-ota built against Tauri 3: the same source tree as mks-ota, with the `tauri` feature bound to tauri 3."

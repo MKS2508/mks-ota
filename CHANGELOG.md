@@ -2,6 +2,24 @@
 
 Versions are git tags (`vX.Y.Z`); consumers pin a `rev`/`tag` (see README).
 
+## 0.7.0 — 2026-11-26
+
+Opt-in policy tables and install phases for apps that want to tell the user where an update is
+(`track/wraith/update-sin-aviso-ni-changelog-ni-feedback`). `decide()` is unchanged: existing
+callers (tpv-el-haido2) keep the 0.6 table.
+
+### Added
+- `policy::PolicyTable` (`normal`/`urgent`/`forced` rows indexed `[Hot, Restart]`) with
+  `PolicyTable::DEFAULT` (the table `decide` always used) and `PolicyTable::AUTO_URGENT`
+  (`urgent × Restart = ApplyWhenIdle`), plus `policy::decide_with(&table, urgency, kind)`.
+  `decide(u, k)` is now `decide_with(&PolicyTable::DEFAULT, u, k)`.
+- `progress::Phase` (`Checking`, `Downloading{downloaded,total}`, `Verifying`, `Staged`, `Applying`,
+  `Done`, `Failed{error}`), serialised with a camelCase `phase` tag.
+- `progress::install_partial_with_progress` / `install_partial_from_file_with_progress` (download →
+  `partial::stage`) and `progress::download_verified_with_progress` (download → minisign, for full
+  installs and sidecar binaries). Same gates, same order as calling the steps by hand; `Failed` is
+  reported right before the `Err`.
+
 ## 0.6.1 — 2026-11-23
 
 Enum `Availability` and update decision helpers on `HubLatest` (`track/wraith/la-decision-de-ota-vive-en-la-app-y-no-en-mks-ota`).
