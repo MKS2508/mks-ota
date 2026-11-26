@@ -11,6 +11,10 @@
 //! | `Hot` (e.g. frontend bundle) | ask | apply when idle | apply when idle |
 //! | `Restart` (e.g. AppImage) | ask | ask (insistently) | apply when idle |
 //!
+//! That is [`PolicyTable::DEFAULT`]. An app may opt into another table with
+//! [`decide_with`] — [`PolicyTable::AUTO_URGENT`] turns `urgent × Restart`
+//! into apply-when-idle for apps whose idle hook covers restarts.
+//!
 //! "Insistently" is UI the app builds from the urgency itself (no
 //! indefinite "later"); the crate only distinguishes asking from applying.
 //!
@@ -55,13 +59,59 @@ pub enum Decision {
     ApplyWhenIdle,
 }
 
-/// The default policy table (see the module docs).
+/// The default policy table (see the module docs). Same as
+/// `decide_with(&PolicyTable::DEFAULT, urgency, kind)` — unchanged since
+/// 0.5, so existing callers (tpv-el-haido2) keep their behaviour.
 pub fn decide(urgency: Urgency, kind: ApplyKind) -> Decision {
-    match (urgency, kind) {
-        (Urgency::Normal, _) => Decision::Ask,
-        (Urgency::Urgent, ApplyKind::Hot) => Decision::ApplyWhenIdle,
-        (Urgency::Urgent, ApplyKind::Restart) => Decision::Ask,
-        (Urgency::Forced, _) => Decision::ApplyWhenIdle,
+    decide_with(&PolicyTable::DEFAULT, urgency, kind)
+}
+
+/// A policy table an app can opt into instead of the default one. Each row
+/// is indexed `[Hot, Restart]`.
+///
+/// The crate still never applies anything without the app's [`IdleHook`]:
+/// a table only says *which* combinations go through [`when_idle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PolicyTable {
+    pub normal: [Decision; 2],
+    pub urgent: [Decision; 2],
+    pub forced: [Decision; 2],
+}
+
+impl PolicyTable {
+    /// The module-docs table: urgent restarts still ask.
+    pub const DEFAULT: PolicyTable = PolicyTable {
+        normal: [Decision::Ask, Decision::Ask],
+        urgent: [Decision::ApplyWhenIdle, Decision::Ask],
+        forced: [Decision::ApplyWhenIdle, Decision::ApplyWhenIdle],
+    };
+
+    /// `DEFAULT` except `urgent × Restart = ApplyWhenIdle`: for apps whose
+    /// idle hook already knows when a restart interrupts nothing (no live
+    /// sessions), so an urgent fix does not wait for a click.
+    pub const AUTO_URGENT: PolicyTable = PolicyTable {
+        normal: [Decision::Ask, Decision::Ask],
+        urgent: [Decision::ApplyWhenIdle, Decision::ApplyWhenIdle],
+        forced: [Decision::ApplyWhenIdle, Decision::ApplyWhenIdle],
+    };
+}
+
+impl Default for PolicyTable {
+    fn default() -> Self {
+        PolicyTable::DEFAULT
+    }
+}
+
+/// [`decide`] against an app-chosen table.
+pub fn decide_with(table: &PolicyTable, urgency: Urgency, kind: ApplyKind) -> Decision {
+    let row = match urgency {
+        Urgency::Normal => &table.normal,
+        Urgency::Urgent => &table.urgent,
+        Urgency::Forced => &table.forced,
+    };
+    match kind {
+        ApplyKind::Hot => row[0],
+        ApplyKind::Restart => row[1],
     }
 }
 
@@ -249,6 +299,37 @@ mod tests {
         ];
         for (urgency, kind, expected) in cases {
             assert_eq!(decide(urgency, kind), expected, "{urgency:?} × {kind:?}");
+        }
+    }
+
+    #[test]
+    fn default_table_is_what_decide_always_was() {
+        assert_eq!(PolicyTable::default(), PolicyTable::DEFAULT);
+        for urgency in [Urgency::Normal, Urgency::Urgent, Urgency::Forced] {
+            for kind in [ApplyKind::Hot, ApplyKind::Restart] {
+                assert_eq!(
+                    decide(urgency, kind),
+                    decide_with(&PolicyTable::DEFAULT, urgency, kind)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_urgent_restart_aplica_en_idle() {
+        use ApplyKind::{Hot, Restart};
+        use Decision::{ApplyWhenIdle, Ask};
+        let t = &PolicyTable::AUTO_URGENT;
+        let cases = [
+            (Urgency::Normal, Hot, Ask),
+            (Urgency::Normal, Restart, Ask),
+            (Urgency::Urgent, Hot, ApplyWhenIdle),
+            (Urgency::Urgent, Restart, ApplyWhenIdle),
+            (Urgency::Forced, Hot, ApplyWhenIdle),
+            (Urgency::Forced, Restart, ApplyWhenIdle),
+        ];
+        for (urgency, kind, expected) in cases {
+            assert_eq!(decide_with(t, urgency, kind), expected, "{urgency:?} × {kind:?}");
         }
     }
 
