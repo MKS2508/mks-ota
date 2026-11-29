@@ -21,6 +21,11 @@
 //! built *inside* that thread (building or dropping a blocking client on a
 //! tokio worker panics), and cancellation through an `AtomicBool` checked
 //! after every read and every backoff slice.
+//!
+//! No path out of the loop is silent: every stop, every failed attempt and
+//! every panic in the thread is reported as [`PushSignal::Disconnected`]
+//! with a reason (and, while retrying, the delay until the next attempt).
+//! The caller's log cannot end at "connecting" with no explanation.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -127,7 +132,9 @@ pub enum PushSignal {
 }
 
 /// Running subscription. [`PushHandle::stop`] ends it and waits for the
-/// thread; dropping the handle also asks it to stop, without waiting.
+/// thread; dropping the handle also asks it to stop, without waiting. Both
+/// paths are reported as [`PushSignal::Disconnected`] with `retry_in: None`,
+/// so a dropped handle no longer leaves a silent hole in the caller's log.
 #[must_use = "dropping the handle stops the subscription"]
 #[derive(Debug)]
 pub struct PushHandle {
@@ -156,7 +163,13 @@ impl Drop for PushHandle {
 /// Starts a subscription on its own thread (`mks-ota-push`). `on_signal` runs
 /// on that thread; keep it short (send on a channel). The only error is
 /// failing to spawn the thread.
-pub fn subscribe<F>(cfg: PushConfig, on_signal: F) -> std::io::Result<PushHandle>
+///
+/// The thread never dies silently: a panic anywhere in it (including inside
+/// `on_signal`) is caught and reported as
+/// [`PushSignal::Disconnected`] with `retry_in: None`. If the callback itself
+/// panics, that subscription ends — a signal source that cannot be called is
+/// not worth keeping alive.
+pub fn subscribe<F>(cfg: PushConfig, mut on_signal: F) -> std::io::Result<PushHandle>
 where
     F: FnMut(PushSignal) + Send + 'static,
 {
@@ -164,15 +177,42 @@ where
     let flag = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("mks-ota-push".into())
-        .spawn(move || run(cfg, flag, on_signal))?;
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(cfg, flag, &mut on_signal);
+            }));
+            if let Err(payload) = result {
+                let reason = format!("push thread panicked: {}", panic_reason(payload));
+                // `on_signal` may be the thing that just panicked. A second
+                // panic here would kill the thread without a trace.
+                let report = std::panic::AssertUnwindSafe(|| {
+                    on_signal(PushSignal::Disconnected {
+                        reason,
+                        retry_in: None,
+                    });
+                });
+                let _ = std::panic::catch_unwind(report);
+            }
+        })?;
     Ok(PushHandle {
         stop,
         thread: Some(thread),
     })
 }
 
+/// Text of a panic payload, for the log line.
+fn panic_reason(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".into()
+    }
+}
+
 /// Reconnect loop. Owns the blocking client for its whole life.
-fn run<F: FnMut(PushSignal)>(cfg: PushConfig, stop: Arc<AtomicBool>, mut on_signal: F) {
+fn run<F: FnMut(PushSignal)>(cfg: PushConfig, stop: Arc<AtomicBool>, on_signal: &mut F) {
     let client = match Client::builder()
         .user_agent(concat!("mks-ota/", env!("CARGO_PKG_VERSION")))
         // In reqwest's blocking client this bounds the wait for the response
@@ -185,6 +225,10 @@ fn run<F: FnMut(PushSignal)>(cfg: PushConfig, stop: Arc<AtomicBool>, mut on_sign
         Ok(client) => client,
         Err(err) => {
             eprintln!("[mks-ota push] could not build the HTTP client, push disabled: {err}");
+            on_signal(PushSignal::Disconnected {
+                reason: format!("could not build the HTTP client: {err}"),
+                retry_in: None,
+            });
             return;
         }
     };
@@ -194,11 +238,11 @@ fn run<F: FnMut(PushSignal)>(cfg: PushConfig, stop: Arc<AtomicBool>, mut on_sign
     let mut attempt: u32 = 0;
     while !stop.load(Ordering::SeqCst) {
         let opened = Instant::now();
-        let connected = connect_once(&client, &cfg, &stop, &mut stream, &mut on_signal);
+        let outcome = connect_once(&client, &cfg, &stop, &mut stream, on_signal);
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        if connected && opened.elapsed() >= cfg.stable_after {
+        if matches!(outcome, Attempt::Streamed(_)) && opened.elapsed() >= cfg.stable_after {
             attempt = 0;
         }
         seed = xorshift(seed);
@@ -210,7 +254,31 @@ fn run<F: FnMut(PushSignal)>(cfg: PushConfig, stop: Arc<AtomicBool>, mut on_sign
             seed,
         );
         attempt = attempt.saturating_add(1);
+        on_signal(PushSignal::Disconnected {
+            reason: outcome.reason(),
+            retry_in: Some(delay),
+        });
         sleep_unless_stopped(delay, &stop);
+    }
+    on_signal(PushSignal::Disconnected {
+        reason: "subscription stopped (PushHandle::stop() or the handle was dropped)".into(),
+        retry_in: None,
+    });
+}
+
+/// How one connection attempt ended.
+enum Attempt {
+    /// The stream was established and then ended; `reason` says how.
+    Streamed(String),
+    /// No usable stream was established; `reason` carries the hub's answer.
+    Failed(String),
+}
+
+impl Attempt {
+    fn reason(self) -> String {
+        match self {
+            Attempt::Streamed(reason) | Attempt::Failed(reason) => reason,
+        }
     }
 }
 
@@ -222,15 +290,15 @@ struct StreamState {
     retry_hint: Option<Duration>,
 }
 
-/// One connection, read until it ends. Returns whether it got as far as a
-/// valid `200 text/event-stream` (i.e. whether `Connected` was emitted).
+/// One connection, read until it ends. `Streamed` means it got as far as a
+/// valid `200 text/event-stream` (i.e. `Connected` was emitted).
 fn connect_once<F: FnMut(PushSignal)>(
     client: &Client,
     cfg: &PushConfig,
     stop: &AtomicBool,
     stream: &mut StreamState,
     on_signal: &mut F,
-) -> bool {
+) -> Attempt {
     let mut request = client
         .get(&cfg.url)
         .header(ACCEPT, "text/event-stream")
@@ -240,19 +308,24 @@ fn connect_once<F: FnMut(PushSignal)>(
     }
     let mut response = match request.send() {
         Ok(response) => response,
-        Err(_) => return false,
+        Err(err) => return Attempt::Failed(format!("request failed: {err}")),
     };
-    let is_stream = response
+    let content_type = response
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.trim()
-                .to_ascii_lowercase()
-                .starts_with("text/event-stream")
-        });
+        .map(str::to_owned);
+    let is_stream = content_type.as_deref().is_some_and(|ct| {
+        ct.trim()
+            .to_ascii_lowercase()
+            .starts_with("text/event-stream")
+    });
     if response.status() != StatusCode::OK || !is_stream {
-        return false;
+        return Attempt::Failed(format!(
+            "unexpected response: {} (content-type: {})",
+            response.status(),
+            content_type.as_deref().unwrap_or("<none>")
+        ));
     }
 
     on_signal(PushSignal::Connected);
@@ -260,12 +333,19 @@ fn connect_once<F: FnMut(PushSignal)>(
     let mut buf = vec![0u8; READ_BUF];
     loop {
         if stop.load(Ordering::SeqCst) {
-            return true;
+            return Attempt::Streamed("stop requested".into());
         }
         // EOF (server closed), timeout (no heartbeat within read_timeout) or
         // a reset: all mean "reconnect".
         let n = match response.read(&mut buf) {
-            Ok(0) | Err(_) => return true,
+            Ok(0) => return Attempt::Streamed("the server closed the stream (EOF)".into()),
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Attempt::Streamed(format!(
+                    "no data for {:?} (read timeout)",
+                    cfg.read_timeout
+                ))
+            }
+            Err(err) => return Attempt::Streamed(format!("stream read failed: {err}")),
             Ok(n) => n,
         };
         for item in parser.feed(&buf[..n]) {

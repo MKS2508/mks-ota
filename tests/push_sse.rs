@@ -110,6 +110,22 @@ fn next(rx: &Receiver<PushSignal>) -> PushSignal {
         .expect("a signal within 5 s")
 }
 
+/// The next signal that is not a retry notice, checking that every retry it
+/// skips carries a reason (and a delay when one is scheduled).
+fn skip_disconnected(rx: &Receiver<PushSignal>) -> PushSignal {
+    loop {
+        match next(rx) {
+            PushSignal::Disconnected { reason, retry_in } => {
+                assert!(!reason.is_empty(), "a disconnect reason is never empty");
+                if let Some(delay) = retry_in {
+                    assert!(delay > Duration::ZERO, "a scheduled retry has a delay");
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 fn wait_for(cond: impl Fn() -> bool, within: Duration) -> bool {
     let until = Instant::now() + within;
     while Instant::now() < until {
@@ -195,7 +211,7 @@ fn a_cut_reconnects_signals_connected_again_and_sends_last_event_id() {
     assert!(matches!(next(&rx), PushSignal::Published(p) if p.version == "1.0.0"));
     assert!(matches!(next(&rx), PushSignal::Published(p) if p.version == "1.0.1"));
     assert_eq!(
-        next(&rx),
+        skip_disconnected(&rx),
         PushSignal::Connected,
         "the caller learns it must re-query /latest"
     );
@@ -227,6 +243,17 @@ fn retry_from_the_server_is_the_minimum_reconnection_delay() {
         ..cfg(url)
     });
     assert_eq!(next(&rx), PushSignal::Connected);
+    match next(&rx) {
+        PushSignal::Disconnected { reason, retry_in } => {
+            assert!(!reason.is_empty(), "the cut is explained");
+            assert_eq!(
+                retry_in,
+                Some(Duration::from_millis(400)),
+                "the server's retry: is the visible delay"
+            );
+        }
+        other => panic!("expected the retry to be reported, got {other:?}"),
+    }
     assert_eq!(next(&rx), PushSignal::Connected);
     let conns = log.lock().unwrap().clone();
     let gap = conns[1].at - conns[0].at;
@@ -294,12 +321,12 @@ fn a_silent_server_is_dropped_after_the_read_timeout() {
     });
 
     assert_eq!(
-        next(&rx),
+        skip_disconnected(&rx),
         PushSignal::Connected,
         "after giving up on the head-less connection"
     );
     assert_eq!(
-        next(&rx),
+        skip_disconnected(&rx),
         PushSignal::Connected,
         "after giving up on the stalled stream"
     );
@@ -367,10 +394,18 @@ fn errors_back_off_and_never_signal_connected() {
     );
     thread::sleep(Duration::from_millis(1500));
     let attempts = log.lock().unwrap().len();
-    assert!(
-        rx.try_recv().is_err(),
-        "an error response is not a connection"
-    );
+    let mut failures = 0;
+    while let Ok(signal) = rx.try_recv() {
+        match signal {
+            PushSignal::Disconnected { reason, retry_in } => {
+                assert!(!reason.is_empty(), "the failure has a reason");
+                assert!(retry_in.is_some(), "the retry has a visible delay");
+                failures += 1;
+            }
+            other => panic!("an error response is not a connection: {other:?}"),
+        }
+    }
+    assert!(failures >= 1, "the failed attempts are visible, not silent");
     // Without backoff a loopback loop would make thousands of attempts.
     assert!(
         attempts <= 25,
