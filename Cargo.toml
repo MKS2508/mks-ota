@@ -37,3 +37,6 @@ tokio = { version = "1", optional = true, features = ["time"] }
 # Signing half for the partial tests: signs artifacts the way the publisher
 # does, so the verify path is exercised against real minisign output.
 minisign = "0.7"
+# `tests/push_sse.rs` subscribes from inside a tokio runtime, the way the
+# Tauri app does (lane push-hilo-muerto: ruling out the async-context panic).
+tokio = { version = "1", features = ["rt", "macros"] }

@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -109,6 +110,22 @@ fn next(rx: &Receiver<PushSignal>) -> PushSignal {
         .expect("a signal within 5 s")
 }
 
+/// The next signal that is not a retry notice, checking that every retry it
+/// skips carries a reason (and a delay when one is scheduled).
+fn skip_disconnected(rx: &Receiver<PushSignal>) -> PushSignal {
+    loop {
+        match next(rx) {
+            PushSignal::Disconnected { reason, retry_in } => {
+                assert!(!reason.is_empty(), "a disconnect reason is never empty");
+                if let Some(delay) = retry_in {
+                    assert!(delay > Duration::ZERO, "a scheduled retry has a delay");
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 fn wait_for(cond: impl Fn() -> bool, within: Duration) -> bool {
     let until = Instant::now() + within;
     while Instant::now() < until {
@@ -194,7 +211,7 @@ fn a_cut_reconnects_signals_connected_again_and_sends_last_event_id() {
     assert!(matches!(next(&rx), PushSignal::Published(p) if p.version == "1.0.0"));
     assert!(matches!(next(&rx), PushSignal::Published(p) if p.version == "1.0.1"));
     assert_eq!(
-        next(&rx),
+        skip_disconnected(&rx),
         PushSignal::Connected,
         "the caller learns it must re-query /latest"
     );
@@ -226,6 +243,17 @@ fn retry_from_the_server_is_the_minimum_reconnection_delay() {
         ..cfg(url)
     });
     assert_eq!(next(&rx), PushSignal::Connected);
+    match next(&rx) {
+        PushSignal::Disconnected { reason, retry_in } => {
+            assert!(!reason.is_empty(), "the cut is explained");
+            assert_eq!(
+                retry_in,
+                Some(Duration::from_millis(400)),
+                "the server's retry: is the visible delay"
+            );
+        }
+        other => panic!("expected the retry to be reported, got {other:?}"),
+    }
     assert_eq!(next(&rx), PushSignal::Connected);
     let conns = log.lock().unwrap().clone();
     let gap = conns[1].at - conns[0].at;
@@ -293,12 +321,12 @@ fn a_silent_server_is_dropped_after_the_read_timeout() {
     });
 
     assert_eq!(
-        next(&rx),
+        skip_disconnected(&rx),
         PushSignal::Connected,
         "after giving up on the head-less connection"
     );
     assert_eq!(
-        next(&rx),
+        skip_disconnected(&rx),
         PushSignal::Connected,
         "after giving up on the stalled stream"
     );
@@ -366,10 +394,18 @@ fn errors_back_off_and_never_signal_connected() {
     );
     thread::sleep(Duration::from_millis(1500));
     let attempts = log.lock().unwrap().len();
-    assert!(
-        rx.try_recv().is_err(),
-        "an error response is not a connection"
-    );
+    let mut failures = 0;
+    while let Ok(signal) = rx.try_recv() {
+        match signal {
+            PushSignal::Disconnected { reason, retry_in } => {
+                assert!(!reason.is_empty(), "the failure has a reason");
+                assert!(retry_in.is_some(), "the retry has a visible delay");
+                failures += 1;
+            }
+            other => panic!("an error response is not a connection: {other:?}"),
+        }
+    }
+    assert!(failures >= 1, "the failed attempts are visible, not silent");
     // Without backoff a loopback loop would make thousands of attempts.
     assert!(
         attempts <= 25,
@@ -398,4 +434,111 @@ fn dropping_the_handle_stops_the_subscription() {
         settled,
         "no new connections after drop"
     );
+}
+
+// ── lane push-hilo-muerto: nobody may die silently ──────────────────────
+
+/// Point 1's repro: `subscribe` called from inside a tokio runtime, like the
+/// app's setup task does. It connects — building the blocking client on the
+/// push thread is safe — so hypothesis (a) is not what killed it.
+#[tokio::test]
+async fn a_subscription_started_inside_a_tokio_runtime_connects() {
+    let (url, _) = server(|_, s| {
+        open_stream(s);
+        send(s, "retry: 5000\n: connected\n\n");
+        hold(Duration::from_secs(2));
+    });
+    let (_handle, rx) = start(cfg(url));
+    assert_eq!(next(&rx), PushSignal::Connected);
+}
+
+/// The measured cause (2026-11-29): the app calls `ota_push::start(app);`
+/// and drops the `PushHandle`, whose `Drop` sets the stop flag. Before this
+/// lane the push thread exited without a single signal, so the log ended at
+/// "conectando al stream SSE" and stayed there. A stop must say so.
+#[test]
+fn a_dropped_handle_reports_why_the_subscription_stopped() {
+    let (url, _) = server(|_, s| {
+        open_stream(s);
+        hold(Duration::from_secs(2));
+    });
+    let (handle, rx) = start(cfg(url));
+    drop(handle);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(PushSignal::Disconnected { reason, retry_in }) => {
+                assert!(
+                    reason.to_lowercase().contains("stop"),
+                    "the reason names the stop: {reason}"
+                );
+                assert_eq!(retry_in, None, "a stop is not retried");
+                return;
+            }
+            // A connection that won the race with `drop` is fine; keep
+            // waiting for the terminal signal instead of going quiet.
+            Ok(_) => {}
+            Err(err) => panic!("the stop must be reported, not silent: {err}"),
+        }
+    }
+}
+
+/// A failed attempt is visible: the reason carries the hub's answer and the
+/// delay until the next try, instead of an undocumented retry loop.
+#[test]
+fn a_failed_attempt_reports_the_status_and_the_retry_delay() {
+    let (url, _) = server(|_, s| {
+        let _ = s.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let (_handle, rx) = start(PushConfig {
+        backoff_min: Duration::from_millis(50),
+        backoff_max: Duration::from_secs(1),
+        ..cfg(url)
+    });
+
+    loop {
+        match next(&rx) {
+            PushSignal::Disconnected { reason, retry_in } => {
+                assert!(reason.contains("503"), "the reason carries the status: {reason}");
+                assert!(retry_in.is_some(), "a retry is scheduled, visibly");
+                return;
+            }
+            other => panic!("an error response is not a connection: {other:?}"),
+        }
+    }
+}
+
+/// A panic anywhere in the push thread — including the consumer's callback —
+/// is turned into a signal instead of an empty log.
+#[test]
+fn a_panicking_callback_is_reported_instead_of_dying_silently() {
+    let (url, _) = server(|_, s| {
+        open_stream(s);
+        hold(Duration::from_secs(3));
+    });
+    let (tx, rx) = mpsc::channel();
+    let panicked = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&panicked);
+    let handle = push::subscribe(cfg(url), move |signal| {
+        let is_connected = matches!(signal, PushSignal::Connected);
+        let _ = tx.send(signal);
+        if is_connected && !flag.swap(true, Ordering::SeqCst) {
+            panic!("boom from the consumer callback");
+        }
+    })
+    .unwrap();
+
+    assert_eq!(next(&rx), PushSignal::Connected);
+    match next(&rx) {
+        PushSignal::Disconnected { reason, retry_in } => {
+            assert!(reason.contains("panicked"), "{reason}");
+            assert_eq!(retry_in, None, "a dead thread does not retry");
+        }
+        other => panic!("the panic must be reported, got {other:?}"),
+    }
+    drop(handle);
 }
