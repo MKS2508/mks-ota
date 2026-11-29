@@ -116,6 +116,14 @@ pub enum PushSignal {
     /// disconnected was not replayed: query `/latest` now.
     Connected,
     Published(Published),
+    /// There is no usable connection, or the subscription ended. `reason`
+    /// is meant for the consumer's log; `retry_in` is how long until the
+    /// next attempt, or `None` when the thread stops for good (handle
+    /// dropped, `stop()`, a panic, or a client that could not be built).
+    ///
+    /// Emitted for every failed attempt and every stream that ends, so a
+    /// reconnection never happens without a reason the consumer can log.
+    Disconnected { reason: String, retry_in: Option<Duration> },
 }
 
 /// Running subscription. [`PushHandle::stop`] ends it and waits for the
