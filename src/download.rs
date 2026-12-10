@@ -218,52 +218,58 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ARTIFACT_URL: &str =
-        "https://wraith.releases.mks2508.systems/api/components/wraith-linux/download/0.1.0/darwin/aarch64/Wraith.app.tar.gz";
-    const EXPECTED_SHA256: &str = "26fb34894265c1b7abc35511a7793b50d481231787ab8987bb4122fd87957299";
-    const EXPECTED_BYTES: u64 = 31_871_987;
+    use crate::test_artifact::{serve, signed_artifact};
 
     #[test]
-    fn downloads_the_real_artifact_and_matches_the_published_sha256() {
+    fn downloads_the_artifact_and_matches_the_published_sha256() {
+        let art = signed_artifact();
+        let url = serve(art.bytes.clone());
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("Wraith.app.tar.gz");
-        let outcome = download(ARTIFACT_URL, &dest, Some(EXPECTED_SHA256), |_| {}).unwrap();
-        assert_eq!(outcome.bytes, EXPECTED_BYTES);
-        assert_eq!(outcome.sha256_hex, EXPECTED_SHA256);
-        assert_eq!(fs::metadata(&dest).unwrap().len(), EXPECTED_BYTES);
+        let outcome = download(&url, &dest, Some(&art.sha256), |_| {}).unwrap();
+        assert_eq!(outcome.bytes, art.bytes.len() as u64);
+        assert_eq!(outcome.sha256_hex, art.sha256);
+        assert_eq!(fs::read(&dest).unwrap(), art.bytes);
     }
 
     #[test]
     fn checksum_mismatch_is_rejected() {
+        let art = signed_artifact();
+        let url = serve(art.bytes);
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("Wraith.app.tar.gz");
         let bogus = "0".repeat(64);
-        let err = download(ARTIFACT_URL, &dest, Some(&bogus), |_| {}).unwrap_err();
+        let err = download(&url, &dest, Some(&bogus), |_| {}).unwrap_err();
         assert!(matches!(err, OtaError::ChecksumMismatch { .. }), "got {err:?}");
+        assert!(!dest.exists(), "a rejected download leaves nothing behind");
     }
 
     #[test]
     fn unknown_sha256_skips_the_checksum_check() {
+        let art = signed_artifact();
+        let url = serve(art.bytes.clone());
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("Wraith.app.tar.gz");
         // None mirrors `HubLatest::sha256_hex()` on a backfilled
         // "sha256:unknown" row.
-        let outcome = download(ARTIFACT_URL, &dest, None, |_| {}).unwrap();
-        assert_eq!(outcome.bytes, EXPECTED_BYTES);
+        let outcome = download(&url, &dest, None, |_| {}).unwrap();
+        assert_eq!(outcome.bytes, art.bytes.len() as u64);
     }
 
     #[test]
     fn resumes_a_partial_download_instead_of_restarting() {
+        let art = signed_artifact();
+        let total = art.bytes.len() as u64;
+        let url = serve(art.bytes.clone());
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("Wraith.app.tar.gz");
 
         // Fabricate a genuinely partial file with a raw ranged GET — half
         // the artifact, not the whole thing.
         let client = Client::new();
-        let half = EXPECTED_BYTES / 2;
+        let half = total / 2;
         let partial = client
-            .get(ARTIFACT_URL)
+            .get(&url)
             .header(RANGE, format!("bytes=0-{}", half - 1))
             .send()
             .unwrap()
@@ -273,7 +279,7 @@ mod tests {
         fs::write(&dest, &partial).unwrap();
 
         let mut saw_progress_above_half = false;
-        let outcome = download(ARTIFACT_URL, &dest, Some(EXPECTED_SHA256), |p| {
+        let outcome = download(&url, &dest, Some(&art.sha256), |p| {
             // If the download had restarted instead of resuming, the first
             // progress tick would report a count below `half`.
             assert!(p.downloaded >= half, "progress went backwards, download restarted instead of resuming: {p:?}");
@@ -284,7 +290,8 @@ mod tests {
         .unwrap();
 
         assert!(saw_progress_above_half);
-        assert_eq!(outcome.bytes, EXPECTED_BYTES);
-        assert_eq!(outcome.sha256_hex, EXPECTED_SHA256);
+        assert_eq!(outcome.bytes, total);
+        assert_eq!(outcome.sha256_hex, art.sha256);
+        assert_eq!(fs::read(&dest).unwrap(), art.bytes);
     }
 }

@@ -41,6 +41,9 @@ pub mod push;
 pub mod verify;
 pub mod watchdog;
 
+#[cfg(test)]
+mod test_artifact;
+
 pub use error::OtaError;
 
 #[cfg(all(test, feature = "tauri"))]
