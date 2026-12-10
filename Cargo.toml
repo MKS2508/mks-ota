@@ -1,6 +1,6 @@
 [package]
 name = "mks-ota"
-version = "0.7.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Updater crate reusable across Tauri apps: hub-agnostic manifest, minisign verification, streaming download, full-package install (macOS), and A/B-slot partial install."
@@ -8,14 +8,9 @@ repository = "https://github.com/MKS2508/mks-ota"
 
 [features]
 default = []
-# Everything that needs a Tauri runtime handle: the custom URI scheme
+# Everything that needs a Tauri 3 runtime handle: the custom URI scheme
 # handler and the hot-apply watchdog timer.
 tauri = ["dep:tauri", "dep:tokio"]
-
-# `tauri-v3` only exists in tauri3/Cargo.toml (the Tauri 3 build of this
-# same source); declared here so the shared `cfg`s don't warn in this build.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tauri-v3"))'] }
 
 [dependencies]
 minisign-verify = "0.2.5"
@@ -30,7 +25,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-tauri = { version = "2", optional = true, default-features = false }
+# Pinned exact: Tauri 3 is alpha and its pre-releases break between alphas.
+# Aligned with what tpv-el-haido2 resolves next to tauri-runtime-cef 3.0.0-alpha.7.
+tauri = { version = "=3.0.0-alpha.6", optional = true, default-features = false }
 tokio = { version = "1", optional = true, features = ["time"] }
 
 [dev-dependencies]
