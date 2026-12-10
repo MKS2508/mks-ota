@@ -124,8 +124,15 @@ fn download_verify_stage_activate_rollback_invalidate() {
     assert_eq!(failed, id);
     assert!(partial::load_state(&dir).active.is_none());
 
-    // ── native invalidation: re-stage, re-activate, bump the binary ──────
-    let id2 = partial::stage(&dir, &latest, &dest, &pubkey, "0.2.12").expect("re-stage the same artifact");
+    // A rollback is not undone by the next poll: the reverted version is
+    // refused until the hub offers another one (c95dbed).
+    let refused = partial::stage(&dir, &latest, &dest, &pubkey, "0.2.12").unwrap_err();
+    assert!(matches!(refused, OtaError::PreviouslyReverted(ref v) if v == "0.3.0"), "got {refused:?}");
+
+    // ── native invalidation: a newer version carrying the same bytes ────
+    // (the version is not part of what is signed; the slot id is the content hash)
+    let latest = HubLatest { version: "0.3.1".to_string(), ..latest };
+    let id2 = partial::stage(&dir, &latest, &dest, &pubkey, "0.2.12").expect("stage the next version");
     assert_eq!(id2, id, "same content hashes to the same slot id");
     partial::activate_staged(&dir, "0.2.12").unwrap();
     assert!(partial::load_state(&dir).active.is_some());

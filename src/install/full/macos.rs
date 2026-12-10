@@ -162,34 +162,19 @@ fn pick_tmp_dir(dest_parent: &Path) -> Result<TempDir, OtaError> {
 mod tests {
     use super::*;
 
-    const ARTIFACT_URL: &str =
-        "https://wraith.releases.mks2508.systems/api/components/wraith-linux/download/0.1.0/darwin/aarch64/Wraith.app.tar.gz";
-    const EXPECTED_BYTES: u64 = 31_871_987;
-
-    /// Cached under the system temp dir across test runs — re-downloading
-    /// 30 MB per test in this module would be wasteful; the artifact is
-    /// immutable at this pinned version.
-    fn real_artifact_path() -> PathBuf {
-        static ARTIFACT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        ARTIFACT
-            .get_or_init(|| {
-                let dir = std::env::temp_dir().join("mks-ota-test-fixtures");
-                fs::create_dir_all(&dir).unwrap();
-                let path = dir.join("Wraith.app.tar.gz");
-                if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) != EXPECTED_BYTES {
-                    let mut resp = reqwest::blocking::get(ARTIFACT_URL).unwrap();
-                    let mut file = fs::File::create(&path).unwrap();
-                    std::io::copy(&mut resp, &mut file).unwrap();
-                }
-                path
-            })
-            .clone()
+    /// A generated `.app.tar.gz` (see `test_artifact`), written once per
+    /// test into the caller's own temp dir: no network, no shared state.
+    fn artifact_path(dir: &Path) -> PathBuf {
+        let path = dir.join("Wraith.app.tar.gz");
+        fs::write(&path, crate::test_artifact::app_bundle_tar_gz()).unwrap();
+        path
     }
 
     #[test]
     fn extracts_dropping_the_leading_app_component() {
         let into = tempfile::tempdir().unwrap();
-        extract_app_bundle(&real_artifact_path(), into.path()).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        extract_app_bundle(&artifact_path(src.path()), into.path()).unwrap();
         assert!(
             into.path().join("Contents/MacOS").exists(),
             "expected Contents/MacOS directly under the extract root, not nested under Wraith.app/"
@@ -204,7 +189,8 @@ mod tests {
         fs::create_dir_all(app_path.join("Contents/MacOS")).unwrap();
         fs::write(app_path.join("Contents/MacOS/old-marker"), b"0.1.0").unwrap();
 
-        install(&real_artifact_path(), &app_path).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        install(&artifact_path(src.path()), &app_path).unwrap();
 
         assert!(app_path.join("Contents/Info.plist").is_file(), "new bundle should be in place");
         assert!(
