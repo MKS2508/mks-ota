@@ -500,15 +500,12 @@ fn a_failed_attempt_reports_the_status_and_the_retry_delay() {
         ..cfg(url)
     });
 
-    loop {
-        match next(&rx) {
-            PushSignal::Disconnected { reason, retry_in } => {
-                assert!(reason.contains("503"), "the reason carries the status: {reason}");
-                assert!(retry_in.is_some(), "a retry is scheduled, visibly");
-                return;
-            }
-            other => panic!("an error response is not a connection: {other:?}"),
+    match next(&rx) {
+        PushSignal::Disconnected { reason, retry_in } => {
+            assert!(reason.contains("503"), "the reason carries the status: {reason}");
+            assert!(retry_in.is_some(), "a retry is scheduled, visibly");
         }
+        other => panic!("an error response is not a connection: {other:?}"),
     }
 }
 
