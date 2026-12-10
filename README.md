@@ -44,27 +44,34 @@ See `CHANGELOG.md` for what each version added.
 mks-ota = { git = "ssh://git@github.com/MKS2508/mks-ota", tag = "v0.1.0" }
 ```
 
-### Tauri 2 or Tauri 3
+### Tauri 3
 
-The Tauri-bound modules (`protocol`, `watchdog::arm_hot_apply`) sit behind the `tauri` feature.
-Which Tauri major that means depends on the package:
+The Tauri-bound modules (`protocol`, `watchdog::arm_hot_apply`) sit behind the `tauri` feature,
+which binds to Tauri 3 (pinned `tauri = "=3.0.0-alpha.6"`; its pre-releases break between alphas):
 
 ```toml
-# Tauri 2
-mks-ota = { git = "ssh://git@github.com/MKS2508/mks-ota", tag = "v0.6.0", features = ["tauri"] }
-
-# Tauri 3 (pinned to tauri =3.0.0-alpha.6): same source, same `mks_ota` crate name
-mks-ota = { package = "mks-ota-tauri3", git = "ssh://git@github.com/MKS2508/mks-ota", tag = "v0.6.0", features = ["tauri"] }
+mks-ota = { git = "ssh://git@github.com/MKS2508/mks-ota", tag = "v0.9.0", features = ["tauri"] }
 ```
 
-They are two packages, not two features, because `tauri` declares `links = "Tauri"` and one
-manifest cannot name both majors (see CHANGELOG 0.6.0). Code that must differ between majors
-uses `#[cfg(feature = "tauri-v3")]`. Test both with:
+Tauri 2 is not supported from 0.9.0 on; apps that still need it stay on a tag `<= v0.8.0`.
 
 ```sh
-cargo test --features tauri                                    # Tauri 2
-cargo test --manifest-path tauri3/Cargo.toml --features tauri  # Tauri 3
+cargo test --features tauri
 ```
+
+### Migrating from `mks-ota-tauri3`
+
+`mks-ota-tauri3` (the `tauri3/` package) no longer exists: the root package `mks-ota` is the
+Tauri 3 build. On your next version bump, change one line of Cargo — drop `package = ...`:
+
+```diff
+-mks-ota = { package = "mks-ota-tauri3", git = "ssh://git@github.com/MKS2508/mks-ota", tag = "v0.8.0", features = ["tauri"] }
++mks-ota = { git = "ssh://git@github.com/MKS2508/mks-ota", tag = "v0.9.0", features = ["tauri"] }
+```
+
+`use mks_ota::...` paths and the `tauri` feature name do not change. Existing tags (v0.6.0,
+v0.7.0, v0.8.0) are untouched and keep working with `package = "mks-ota-tauri3"`; a new tag
+that still carries that `package =` fails to resolve (no such package in the repo).
 
 The pubkey, the hub URL, and which artifact classes to request are the caller's responsibility —
 this crate has no baked configuration.

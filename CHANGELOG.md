@@ -2,6 +2,27 @@
 
 Versions are git tags (`vX.Y.Z`); consumers pin a `rev`/`tag` (see README).
 
+## 0.9.0 — unreleased
+
+The root package is the Tauri 3 build. `mks-ota-tauri3` is retired (decision of 2026-12-10).
+
+### Changed (breaking)
+- `tauri` feature now binds to `tauri = "=3.0.0-alpha.6"` (was `tauri = "2"`). Tauri 2 apps stay
+  on a tag `<= v0.8.0`.
+- The package version in the manifest is 0.9.0; the tag is created by the release, not here.
+
+### Removed
+- `tauri3/` (package `mks-ota-tauri3`, its second manifest, lockfile and shared-`src` trick) and
+  the `tauri-v3` feature marker / `check-cfg`. The only use of the marker in `src/` was the
+  `tauri_major` test, now a plain `"3."` assertion.
+- CI builds one package.
+
+### Migrating from `mks-ota-tauri3`
+In the next version bump change the dependency line from
+`mks-ota = { package = "mks-ota-tauri3", git = "...", tag = "v0.8.0", features = ["tauri"] }` to
+`mks-ota = { git = "...", tag = "v0.9.0", features = ["tauri"] }`. Tags v0.6.0, v0.7.0 and v0.8.0
+are untouched and keep resolving with `package = "mks-ota-tauri3"`.
+
 ## 0.7.0 — 2026-11-26
 
 Opt-in policy tables and install phases for apps that want to tell the user where an update is
