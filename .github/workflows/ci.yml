@@ -23,9 +23,11 @@ jobs:
       - uses: actions/checkout@v5
 
       # Pinned, not floating `stable`: this crate produces installers.
-      # 1.98 is the toolchain the Linux suite was verified against
-      # (rust:1.98-slim container, 57 passed / 0 failed / 1 ignored).
+      # 1.98 is the toolchain the Linux suite was verified against. The suite
+      # needs no network: it serves its own signed artifact on loopback.
       - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: clippy
 
       # Caches ~/.cargo registry + per-job target/ keyed on Cargo.toml hash.
       - uses: Swatinem/rust-cache@v2
@@ -39,3 +41,7 @@ jobs:
       # `!cancelled()`: reports on its own even if the step above failed.
       - if: ${{ !cancelled() }}
         run: cargo test --features tauri
+
+      # The gate is red on any warning, in every target (tests included).
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets --features tauri -- -D warnings
